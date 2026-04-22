@@ -1,0 +1,210 @@
+import os
+import re
+import tkinter as tk
+from tkinter import messagebox, filedialog, Toplevel, Listbox, Text, Scrollbar
+import rarfile
+from datetime import datetime, timedelta
+
+# Настройки путей
+BASE_ENCR_PATH = r"\\arcserv\m$\arch\FNS311\encr"
+BASE_DECR_PATH = r"\\arcserv\m$\arch\FNS311\decr"
+
+# Проверка наличия unrar
+try:
+    rarfile.UNRAR_TOOL = "u:\\Управление автоматизации\\ТЕХ.ПОДДЕРЖКА\\scripts\\Python_scripts\\311\\UnRAR.exe"
+    rarfile.tool_setup()
+except rarfile.RarCannotExec:
+    messagebox.showerror("Ошибка", "Не найдена утилита unrar. Установите unrar и добавьте её в PATH.")
+    exit(1)
+
+# Глобальные переменные
+found_files = []
+
+def search_in_archive(archive, target_folder, search_pattern):
+    found = []
+    for file_info in archive.infolist():
+        if file_info.filename.startswith(target_folder) and re.search(search_pattern, file_info.filename):
+            found.append(file_info.filename)
+    return found
+
+def find_files():
+    global found_files
+    search_names = entry.get("1.0", tk.END).strip()  # Получаем текст из многострочного поля
+    plus_days = plus_days_entry.get().strip()
+
+    if not search_names:
+        messagebox.showwarning("Ошибка", "Введите имена файлов!")
+        return
+
+    if not plus_days.isdigit():
+        messagebox.showerror("Ошибка", "Введите только цифры для plus_days!")
+        return
+
+    plus_days = int(plus_days)
+    found_files = []
+
+    # Разделяем имена файлов по строкам
+    file_names = [name.strip() for name in search_names.split("\n") if name.strip()]
+
+    for search_name in file_names:
+        # Парсим имя файла
+        pattern = r"^(?P<prefix>[A-Z0-9]+)_(?P<code>\d{4})(?P<date>\d{8})_(?P<number>\d+)_(?P<suffix>\d+)\.XML$"
+        match = re.match(pattern, search_name)
+        if not match:
+            messagebox.showerror("Ошибка", f"Неверный формат имени файла: {search_name}!")
+            continue
+
+        date_str = match.group("date")
+        number = match.group("number")
+        
+        try:
+            file_date = datetime.strptime(date_str, "%Y%m%d")
+        except ValueError:
+            messagebox.showerror("Ошибка", f"Неверный формат даты в имени файла: {search_name}!")
+            continue
+
+        year = date_str[:4]
+        
+        # Поиск основного файла
+        encr_archive_path = os.path.join(BASE_ENCR_PATH, year, f"{date_str}.rar")
+        if os.path.exists(encr_archive_path):
+            try:
+                with rarfile.RarFile(encr_archive_path) as archive:
+                    target_folder = f"{date_str}/INcopy/"
+                    found = search_in_archive(archive, target_folder, re.escape(search_name))
+                    if found:
+                        found_files.append(("Файл", encr_archive_path, found[0], number))
+            except Exception as e:
+                messagebox.showerror("Ошибка", f"Ошибка чтения архива: {encr_archive_path}\n{str(e)}")
+
+        # Поиск квитанций
+        current_date = file_date
+        for day in range(plus_days + 1):
+            check_date = current_date + timedelta(days=day)
+            check_date_str = check_date.strftime("%Y%m%d")
+            year = check_date.strftime("%Y")
+            
+            decr_archive_path = os.path.join(BASE_DECR_PATH, year, f"{check_date_str}.rar")
+            if os.path.exists(decr_archive_path):
+                try:
+                    with rarfile.RarFile(decr_archive_path) as archive:
+                        target_folder = f"{check_date_str}/designed/"
+                        # Ищем файлы, начинающиеся на SFF или SBF и содержащие номер number
+                        receipt_pattern = rf"(SFF|SBF).*_{number}_.*\.XML$"
+                        found = search_in_archive(archive, target_folder, receipt_pattern)
+                        for f in found:
+                            found_files.append(("Квитанция", decr_archive_path, f, number))
+                except Exception as e:
+                    messagebox.showerror("Ошибка", f"Ошибка чтения архива: {decr_archive_path}\n{str(e)}")
+
+    # Вывод результатов
+    if not found_files:
+        messagebox.showinfo("Результат", "Ничего не найдено!")
+        return
+
+    # Создаем окно с результатами
+    result_window = Toplevel(root)
+    result_window.title("Результаты поиска")
+    result_window.geometry("800x400")
+
+    # Список для отображения результатов
+    listbox = Listbox(result_window, width=100, height=20)
+    listbox.pack(pady=10, padx=10, fill=tk.BOTH, expand=True)
+
+    # Группируем результаты по файлам и квитанциям
+    file_results = {}
+    for file_type, archive_path, file_path, number in found_files:
+        if number not in file_results:
+            file_results[number] = {"file": None, "receipts": []}
+        if file_type == "Файл":
+            file_results[number]["file"] = (archive_path, file_path)
+        else:
+            file_results[number]["receipts"].append((archive_path, file_path))
+
+    # Выводим результаты
+    total_files = 0
+    total_receipts = 0
+    for idx, (number, data) in enumerate(file_results.items(), start=1):
+        file_info = data["file"]
+        receipts = data["receipts"]
+        
+        if file_info:
+            total_files += 1
+            listbox.insert(tk.END, f"{idx}. Файл: {os.path.basename(file_info[1])}\n   Архив: {file_info[0]}\n")
+        
+        if receipts:
+            total_receipts += len(receipts)
+            listbox.insert(tk.END, f"   Найдено квитанций: {len(receipts)}\n")
+            for receipt_idx, (archive_path, file_path) in enumerate(receipts, start=1):
+                listbox.insert(tk.END, f"      {receipt_idx}. Квитанция: {os.path.basename(file_path)}\n         Архив: {archive_path}\n")
+        
+        listbox.insert(tk.END, "\n")
+
+    # Выводим общее количество
+    listbox.insert(tk.END, f"Итого:\n   Найдено файлов: {total_files}\n   Найдено квитанций: {total_receipts}\n")
+
+    # Кнопка "Скачать всё" в окне результатов
+    download_button = tk.Button(result_window, text="Скачать всё", command=unrar_file)
+    download_button.pack(pady=10)
+
+def unrar_file():
+    global found_files
+    if not found_files:
+        messagebox.showwarning("Ошибка", "Нет файлов для скачивания!")
+        return
+
+    # Выбор папки для извлечения
+    unrar_folder = filedialog.askdirectory(title="Выберите папку для извлечения")
+    if not unrar_folder:
+        return  # Пользователь отменил выбор
+
+    # Извлечение файла из всех найденных архивов
+    extracted_files = []
+    for file_type, archive_path, file_path, _ in found_files:
+        try:
+            with rarfile.RarFile(archive_path) as archive:
+                # Извлекаем файл в корень папки
+                file_name = os.path.basename(file_path)  # Получаем имя файла без пути
+                target_path = os.path.join(unrar_folder, file_name)
+                with archive.open(file_path) as source, open(target_path, "wb") as target:
+                    target.write(source.read())
+                extracted_files.append(target_path)
+        except rarfile.Error as e:
+            messagebox.showerror("Ошибка", f"Не удалось извлечь файл из архива {archive_path}: {e}")
+        except Exception as e:
+            messagebox.showerror("Ошибка", f"Ошибка при извлечении файла: {e}")
+
+    if extracted_files:
+        messagebox.showinfo("Успех", f"Файлы извлечены в папку:\n{unrar_folder}")
+    else:
+        messagebox.showinfo("Ошибка", "Файлы не были извлечены.")
+
+# Графический интерфейс
+root = tk.Tk()
+root.title("Поиск документов ФНС311")
+
+main_frame = tk.Frame(root, padx=10, pady=10)
+main_frame.pack(fill=tk.BOTH, expand=True)
+
+# Многострочное поле для ввода имен файлов
+tk.Label(main_frame, text="Введите имена файлов (каждый с новой строки)\nПримеры файлов:\nSFC014525201_770520240306_287900002400163734_700.XML\nSBC014525201_770520241218_287900002410073803_200.XML").grid(row=0, column=0, sticky="w")
+entry = Text(main_frame, width=60, height=10)
+entry.grid(row=1, column=0, columnspan=2, padx=5, pady=5)
+
+# Добавляем Scrollbar для удобства
+scrollbar = Scrollbar(main_frame, command=entry.yview)
+scrollbar.grid(row=1, column=2, sticky="ns")
+entry.config(yscrollcommand=scrollbar.set)
+
+tk.Label(main_frame, text="Дней для поиска квитанций:").grid(row=2, column=0, sticky="w")
+plus_days_entry = tk.Entry(main_frame, width=10)
+plus_days_entry.insert(0, "3")
+plus_days_entry.grid(row=2, column=1, padx=5, pady=5, sticky="w")
+
+btn_frame = tk.Frame(main_frame)
+btn_frame.grid(row=3, columnspan=2, pady=10)
+
+tk.Button(btn_frame, text="Найти", command=find_files).pack(side=tk.LEFT, padx=5)
+tk.Button(btn_frame, text="Выход", command=root.destroy).pack(side=tk.LEFT, padx=5)
+
+root.mainloop()
